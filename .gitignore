@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+# Salidas locales del benchmark
+benchmark/evaluacion/salidas/
+benchmark/evaluacion/resultados/
+benchmark/evaluacion/.venv/
+# Nunca subir estado de workspaces ni credenciales
+workspaces/
+runtime/
+*.sqlite3
+.env
+.env.*
+!.env.example

@@ -1,0 +1,12 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pedidos Granero</title></head>
+<body><h1>Pedidos</h1>
+<table id="tabla-pedidos"><thead><tr><th>#</th><th>Cliente</th><th>Fecha</th><th>Estado</th><th>Total</th></tr></thead><tbody></tbody></table>
+<form id="form-pedido"><input name="cliente_id" type="number" placeholder="Cliente" required>
+<input name="sku" placeholder="SKU" required><input name="cantidad" type="number" min="1" required><button>Crear</button></form>
+<script>
+async function cargar(){const r=await fetch('/pedidos');const d=await r.json();
+document.querySelector('#tabla-pedidos tbody').innerHTML=d.map(p=>`<tr><td>${p.id}</td><td>${p.cliente_id}</td><td>${p.fecha}</td><td>${p.estado}</td><td>${(p.total_centavos/100).toFixed(2)}</td></tr>`).join('');}
+document.getElementById('form-pedido').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);
+await fetch('/pedidos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cliente_id:+f.get('cliente_id'),partidas:[{sku:f.get('sku'),cantidad:+f.get('cantidad')}]})});cargar();};
+cargar();
+</script></body></html>

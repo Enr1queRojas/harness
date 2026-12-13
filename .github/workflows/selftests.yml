@@ -1,0 +1,31 @@
+name: selftests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Dependencias
+        run: pip install pyyaml
+      - name: Configurar git para los repos temporales de las pruebas
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          git config --global init.defaultBranch main
+      - name: Sintaxis
+        run: |
+          python -m py_compile harness/swarm.py benchmark/evaluacion/metricas.py
+          bash -n host/swarm harness/bootstrap.sh benchmark/evaluacion/evaluar.sh
+      - name: Pruebas del orquestador
+        working-directory: harness
+        run: python -m unittest discover -s selftests -v

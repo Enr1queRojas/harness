@@ -1,0 +1,175 @@
+# ═════════════════════════════════════════════════════════════════════════════
+#  Escalada · configuración de UN proyecto
+#  Vive en ~/swarm/workspaces/<proyecto>/swarm.yaml (nunca dentro del repo).
+#  Todo lo configurable está aquí: no hace falta tocar el código del harness.
+#
+#  Reglas de mezcla con la plantilla del harness (harness/defaults/swarm.yaml):
+#   · Las secciones se mezclan clave por clave: puedes borrar lo que no cambies.
+#   · `cli` se mezcla por proveedor: basta `cli: {claude: {subscription_confirmed: true}}`.
+#   · `roles` se toma COMPLETO de este archivo si lo defines (quitar un rol aquí lo quita de verdad).
+#  Cambiar este archivo a mitad de un encargo pausa el encargo (control de integridad).
+# ═════════════════════════════════════════════════════════════════════════════
+
+# ── Sandbox (lo lee el host al crear la sandbox con `swarm up`) ───────────────
+sandbox:
+  template: swarm-base:2        # plantilla sbx con los CLIs instalados (ver bootstrap.sh)
+  cpus: 2
+  memory: 3g
+  stop_after_run: true          # detener la sandbox al terminar o pausar un encargo
+
+# ── Proyecto ─────────────────────────────────────────────────────────────────
+project:
+  base_branch: main             # rama de la que parten los agentes
+  test_command: make test       # comando que valida el proyecto; debe fallar si fallan los tests
+  push: false                   # true = push de la rama aprobada a origin al terminar
+  language: español             # idioma de mensajes, plan y reportes
+  autonomia: alta               # alta: espera cuotas, escala a agentes y solo para por presupuesto,
+                                #       integridad, decisiones irreversibles o fallo definitivo
+                                # normal: pausa ante cualquier imprevisto y espera `swarm resume`
+
+# ── Límites de ejecución ─────────────────────────────────────────────────────
+limits:
+  max_agent_calls: 60           # tope duro de llamadas a agentes por encargo
+  max_parallel_agents: 2        # agentes trabajando a la vez dentro de la sandbox
+  max_work_rounds: 6            # rondas de trabajo + preguntas antes de integrar
+  max_integration_rounds: 3     # intentos de integrar y corregir tests
+  max_review_rounds: 2          # rondas de cambios que puede pedir el revisor
+  question_timeout_rounds: 2    # pregunta sin respuesta tras N rondas → la decide el arquitecto
+  max_strikes: 2                # fallas seguidas de un rol (salirse de su área, sin STATUS) antes de pausar
+  agent_timeout_min: 40         # tiempo máximo de una llamada a un agente
+  test_timeout_min: 30          # tiempo máximo de test_command
+  min_free_disk_mb: 2048
+  min_available_ram_mb: 512
+
+# Llamadas simultáneas por proveedor (cuida cuotas de suscripción y detección de abuso)
+concurrency:
+  claude: 1
+  codex: 1
+  agy: 1
+
+# ── Cuotas ───────────────────────────────────────────────────────────────────
+quota:
+  cooldown_min: 300             # un proveedor sin cuota se reintenta solo tras N min (0 = solo manual)
+  wait_max_h: 12                # modo alto: horas máximas esperando cuota por encargo antes de pausar
+  patterns:                     # texto (regex, sin distinguir mayúsculas) que indica límite de cuota
+    - 'rate.?limit'
+    - 'usage.?limit'
+    - 'quota'
+    - 'too many requests'
+    - '\b429\b'
+    - 'limit reached'
+    - 'resets? at'
+    - 'weekly limit'
+    - '5-hour limit'
+    - 'out of credits'
+
+# ── Esperas ──────────────────────────────────────────────────────────────────
+waits:
+  step_sec: 60                  # cada cuánto se revisa mientras espera cuota o recursos
+  resource_max_min: 30          # modo alto: minutos esperando RAM/disco antes de pausar
+
+# ── Prompts ──────────────────────────────────────────────────────────────────
+prompts:
+  dir: ""                       # carpeta (relativa al workspace) con prompts propios que reemplazan
+                                # a los del harness por nombre: protocol.md, architect.md, specialist.md,
+                                # integrator.md, reviewer.md. Vacío = usar los del harness.
+  inbox_messages: 25            # últimos mensajes del tablero que ve cada agente
+  contract_max_chars: 12000     # cuánto del contrato se incluye en el prompt de cada especialista
+  memory_max_chars: 6000        # cuánto de memory.md ven arquitecto, integrador y revisor
+  test_output_chars: 6000       # cuánta salida de tests recibe el integrador
+
+# ── Puertos asignados a cada rol (para que sus contenedores no choquen) ──────
+ports:
+  base: 3100                    # el rol n-ésimo recibe base + n * step
+  step: 100
+
+# ── Seguridad ────────────────────────────────────────────────────────────────
+security:
+  protected_paths:              # prefijos que ningún agente puede modificar en el repo
+    - .git/
+    - .gitignore
+    - .gitmodules
+    - .claude/
+    - .codex/
+    - .agy/
+    - .swarm/
+  protected_names:              # nombres de archivo que ningún agente puede modificar
+    - .env
+    - auth.json
+    - credentials.json
+  extra_strip_env: []           # variables de entorno adicionales que nunca llegan a los agentes
+                                # (las llaves de API conocidas, *_API_KEY, AWS_* y AZURE_* se quitan siempre)
+
+# ── CLIs ─────────────────────────────────────────────────────────────────────
+# Cómo se invoca cada CLI sin interfaz. Variables: {model} {prompt} {prompt_file} {exchange_dir}.
+# El prompt también entra por stdin. "default" como modelo omite --model.
+# subscription_confirmed: actívalo SOLO tras verificar sesión personal y que no se cobre por API.
+cli:
+  claude:
+    subscription_confirmed: false
+    # acceptEdits no deja correr comandos: --allowedTools habilita solo los necesarios para probar.
+    cmd: [claude, -p, --model, "{model}", --permission-mode, acceptEdits, --add-dir, "{exchange_dir}",
+          --allowedTools, "Bash(make:*)", "Bash(pytest:*)", "Bash(python3:*)", "Bash(pip:*)", "Bash(npm:*)",
+          "Bash(npx:*)", "Bash(node:*)", "Bash(docker compose:*)", "Bash(curl:*)", "Bash(ls:*)",
+          "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
+          --output-format, json]
+  codex:
+    subscription_confirmed: false
+    # workspace-write corta la red por defecto; se habilita (la red la sigue limitando la política de sbx).
+    cmd: [codex, exec, --model, "{model}", --sandbox, workspace-write,
+          -c, sandbox_workspace_write.network_access=true, --add-dir, "{exchange_dir}", "-"]
+  agy:
+    subscription_confirmed: false
+    # Verifica en tu primer encargo que accept-edits deje correr tests en headless.
+    cmd: [agy, --model, "{model}", --mode=accept-edits, -p, "{prompt}"]
+
+# ── Roles ────────────────────────────────────────────────────────────────────
+# kind: architect | integrator | reviewer (exactamente uno de cada) | specialist (los que quieras)
+# ladder: escalera "cli:modelo"; se sube un peldaño cuando el rol falla o se queda sin cuota.
+# owns: globs de rutas del repo que SOLO ese rol puede modificar.
+roles:
+  arquitecto:
+    kind: architect
+    ladder: ["claude:opus", "codex:default", "agy:default"]
+    owns: []                    # el contrato vive en el workspace; agrega carpetas solo para código compartido
+
+  integrador:
+    kind: integrator
+    ladder: ["codex:default", "claude:sonnet", "agy:default"]
+    owns: []                    # puede tocar código de unión al integrar
+
+  revisor:
+    kind: reviewer
+    ladder: ["claude:sonnet", "codex:default", "agy:default"]
+    owns: []
+
+  # ── Especialistas: agrega, quita o renombra según el proyecto ──
+  backend:
+    kind: specialist
+    description: API, lógica de negocio, servicios
+    ladder: ["codex:default", "claude:sonnet", "agy:default"]
+    owns: ["backend/**", "api/**"]
+
+  frontend:
+    kind: specialist
+    description: Interfaz web, componentes, estilos
+    ladder: ["agy:default", "codex:default", "claude:sonnet"]
+    owns: ["frontend/**", "web/**"]
+
+  datos:
+    kind: specialist
+    description: Esquema de base de datos, migraciones, queries, vistas
+    ladder: ["codex:default", "claude:sonnet", "agy:default"]
+    owns: ["db/**", "migrations/**"]
+
+  qa:
+    kind: specialist
+    description: Tests de integración y end-to-end, fixtures
+    ladder: ["agy:default", "codex:default", "claude:sonnet"]
+    owns: ["tests/**", "e2e/**"]
+
+  infra:
+    kind: specialist
+    description: Dockerfiles, docker-compose, CI, scripts de despliegue
+    ladder: ["codex:default", "claude:sonnet", "agy:default"]
+    owns: ["docker/**", "docker-compose*.yml", "Dockerfile*", ".github/**", "deploy/**", "Makefile"]

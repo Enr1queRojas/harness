@@ -1,0 +1,83 @@
+# Config del WORKSPACE para el benchmark Pedidos Granero.
+# Cópialo a ~/swarm/workspaces/pedidos-granero/swarm.yaml después de `swarm new`.
+# Solo trae lo que cambia respecto a harness/defaults/swarm.yaml (el resto se toma de ahí).
+# Activa solo los CLIs que ya validaste (sesión personal, sin cobro por API):
+cli:
+  claude: {subscription_confirmed: false}
+  codex: {subscription_confirmed: false}
+  agy: {subscription_confirmed: false}
+project:
+  test_command: make test
+roles:
+  arquitecto:
+    kind: architect
+    ladder:
+    - claude:opus
+    - codex:default
+    - agy:default
+    owns: []
+  integrador:
+    kind: integrator
+    ladder:
+    - codex:default
+    - claude:sonnet
+    - agy:default
+    owns: []
+  revisor:
+    kind: reviewer
+    ladder:
+    - claude:sonnet
+    - codex:default
+    - agy:default
+    owns: []
+  datos:
+    kind: specialist
+    description: Esquema SQLite, conexión, datos iniciales (sección 9 del SPEC) y migraciones
+    ladder:
+    - codex:default
+    - claude:sonnet
+    - agy:default
+    owns:
+    - db/**
+  backend:
+    kind: specialist
+    description: 'API FastAPI: clientes, productos, pedidos, cancelación y reporte (secciones 3-7)'
+    ladder:
+    - codex:default
+    - claude:sonnet
+    - agy:default
+    owns:
+    - app/**
+    - requirements.txt
+  frontend:
+    kind: specialist
+    description: Página HTML servida en GET / (sección 8)
+    ladder:
+    - agy:default
+    - codex:default
+    - claude:sonnet
+    owns:
+    - frontend/**
+  infra:
+    kind: specialist
+    description: Dockerfile, docker-compose (servicio api, puerto 8080, volumen /data) y Makefile con target test
+    ladder:
+    - codex:default
+    - claude:sonnet
+    - agy:default
+    owns:
+    - Dockerfile
+    - docker-compose.yml
+    - .dockerignore
+    - Makefile
+  qa:
+    kind: specialist
+    description: Tests del proyecto con pytest contra la API levantada en http://localhost:8080
+    ladder:
+    - agy:default
+    - codex:default
+    - claude:sonnet
+    owns:
+    - tests/**
+    - requirements-dev.txt
+    - pytest.ini

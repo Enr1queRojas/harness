@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Host Ubuntu: a sandbox per project, one active run across the server by default.
+set -euo pipefail
+umask 077
+# Tres lugares separados:
+#   HARNESS     ~/swarm/harness              código + prompts + plantilla (reutilizable; solo lectura en cada sandbox)
+#   WORKSPACES  ~/swarm/workspaces/<nombre>  estado de cada proyecto: config, tablero, contrato, worktrees, reportes
+#   PROYECTO    tu repo                      solo código; recibe ramas swarm/<id>/<rol>
+SWARM_ROOT=${SWARM_ROOT:-$HOME/swarm}
+HARNESS=${SWARM_HARNESS:-$SWARM_ROOT/harness}
+WSROOT=${SWARM_WORKSPACES:-$SWARM_ROOT/workspaces}
+REG=${SWARM_REGISTRY:-$SWARM_ROOT/registry}
+mkdir -p "$REG" "$WSROOT"
+valid() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,54}$ ]] || { echo 'Nombre inválido'; exit 1; }; }
+need() { valid "$1"; [[ -f "$REG/$1.path" ]] || { echo 'Proyecto no registrado' >&2; exit 1; }; cat "$REG/$1.path"; }
+wsof() { cat "$REG/$1.ws"; }
+# Lee un valor del swarm.yaml del proyecto (plantilla del harness + workspace). Requiere python3-yaml en el host.
+conf() { PYTHONDONTWRITEBYTECODE=1 python3 "$HARNESS/swarm.py" --workspace "$(wsof "$1")" config-get "$2"; }
+inside() { [[ $1 == "$2" || $1 == "$2"/* ]]; }   # ¿$1 está dentro de $2?
+# Variables que el orquestador lee dentro de la sandbox (rutas absolutas idénticas a las del host).
+envs() { local name=$1; printf '%s\n' -e "SWARM_HARNESS=$HARNESS" -e "SWARM_PROJECT=$(cat "$REG/$name.path")" -e "SWARM_WORKSPACE=$(wsof "$name")" -e PYTHONDONTWRITEBYTECODE=1; }
+cmd=${1:-help}; shift || true
+case "$cmd" in
+ new)
+  dir=$(cd "${1:?ruta}" && pwd -P); name=${2:-$(basename "$dir")}; valid "$name"
+  [[ -d "$dir/.git" ]] || { echo 'Se requiere un repo git normal'; exit 1; }
+  [[ ! -e "$REG/$name.path" ]] || { echo 'Proyecto ya registrado'; exit 1; }
+  [[ -f "$HARNESS/swarm.py" ]] || { echo "No encuentro el harness en $HARNESS"; exit 1; }
+  ws=$(mkdir -p "$WSROOT/$name" && cd "$WSROOT/$name" && pwd -P)
+  for a in "$ws:$dir" "$dir:$ws" "$HARNESS:$dir" "$ws:$HARNESS"; do
+    if inside "${a%%:*}" "${a#*:}"; then echo "Separación inválida: ${a%%:*} está dentro de ${a#*:}"; exit 1; fi
+  done
+  [[ -e "$ws/swarm.yaml" ]] || cp "$HARNESS/defaults/swarm.yaml" "$ws/swarm.yaml"
+  [[ -e "$ws/memory.md" ]] || cp "$HARNESS/defaults/memory.md" "$ws/memory.md"
+  if [[ -d "$dir/.swarm" ]]; then echo "⚠ $dir/.swarm es de una versión anterior: ya no se usa, puedes quitarlo del repo."; fi
+  printf '%s\n' "$dir" > "$REG/$name.path"; printf '%s\n' "$ws" > "$REG/$name.ws"
+  echo "Proyecto:  $dir"; echo "Workspace: $ws"; echo "Harness:   $HARNESS (solo lectura en la sandbox)"
+  echo "1) Edita $ws/swarm.yaml   2) swarm up $name   3) swarm shell $name → login en los CLIs → swarm init"
+  ;;
+ up)
+  # Crea la sandbox con los valores de la sección sandbox: del swarm.yaml.
+  name=${1:?proyecto}; dir=$(need "$name"); ws=$(wsof "$name")
+  if sbx ls 2>/dev/null | grep -qw "swarm-$name"; then echo "La sandbox swarm-$name ya existe (bórrala con sbx rm para recrearla con otros recursos)"; exit 0; fi
+  # Proyecto y workspace en lectura/escritura; harness en solo lectura (se comparte entre sandboxes).
+  # No automatic retry: a failed create may leave resources to inspect.
+  sbx create --name "swarm-$name" --pull never -t "$(conf "$name" sandbox.template)" \
+    --cpus "$(conf "$name" sandbox.cpus)" --memory "$(conf "$name" sandbox.memory)" \
+    --skills off --static-mcp none shell "$dir" "$ws" "$HARNESS:ro"
+  echo "Sandbox swarm-$name lista. Siguiente: swarm shell $name → login en los CLIs → swarm init"
+
+  ;;
+ run|resume)
+  name=${1:?proyecto}; shift; dir=$(need "$name")
+  if [[ $cmd == run ]]; then [[ $# == 1 ]] || { echo 'Uso: swarm run proyecto "encargo"'; exit 1; }; fi
+  # Host tmux receives argv directly, not interpolated shell strings.
+  tmux new-session -s "swarm-$name" "$(realpath "$0")" __execute "$name" "$cmd" "$@"
+  ;;
+ __execute)
+  name=${1:?}; shift; dir=$(need "$name")
+  exec 9>"$REG/server.lock"
+  # Fila: si otro proyecto está corriendo, espera su turno en vez de salir.
+  flock -n 9 || { echo "⏳ En fila: otro proyecto está corriendo; $name arranca cuando termine."; flock 9; }
+  # Cuota compartida entre proyectos: {proveedor: fecha}. Expira sola tras SWARM_QUOTA_COOLDOWN_MIN.
+  blocked=$(python3 - "$REG/quota.json" "${SWARM_QUOTA_COOLDOWN_MIN:-300}" <<'PY'
+import json, sys
+from datetime import datetime
+from pathlib import Path
+f, cd = Path(sys.argv[1]), int(sys.argv[2])
+q = json.loads(f.read_text()) if f.exists() else {}
+now = datetime.now()
+print(",".join(f"{p}@{t}" for p, t in q.items() if not cd or (now - datetime.fromisoformat(t)).total_seconds() < cd * 60))
+PY
+)
+  rc=0
+  tty=(); [[ -t 0 ]] && tty=(-it)   # sin terminal (arranque automático) no se pide TTY
+  mapfile -t E < <(envs "$name")
+  sbx exec "${tty[@]}" -w "$(wsof "$name")" "${E[@]}" -e "SWARM_BLOCKED_PROVIDERS=$blocked" \
+    "swarm-$name" python3 "$HARNESS/swarm.py" "$@" || rc=$?
+  # Nunca consulta ni reinicia límites de las cuentas: solo copia lo que detectó el proyecto.
+  python3 - "$(wsof "$name")" "$REG/quota.json" <<'PY'
+import json, sqlite3, sys
+from pathlib import Path
+ws, dest = map(Path, sys.argv[1:]); db = ws / "runtime/state.sqlite3"
+q = json.loads(dest.read_text()) if dest.exists() else {}
+if db.exists():
+    with sqlite3.connect(db) as c:
+        for p, t in c.execute("SELECT provider, detected FROM quota"):
+            q[p] = max(q.get(p, t), t)
+tmp = dest.with_suffix(".tmp"); tmp.write_text(json.dumps(q)); tmp.replace(dest)
+PY
+  if [[ $(conf "$name" sandbox.stop_after_run) != false ]]; then sbx stop "swarm-$name" || true; fi
+  flock -u 9
+  echo "swarm exit=$rc"; if [[ -t 0 ]]; then read -r -p 'Enter para cerrar' || true; fi
+  exit "$rc"
+  ;;
+ resume-pending)
+  # Retoma, uno por uno, los encargos que quedaron a medias por reinicio, cuota o recursos.
+  # Los que pararon por presupuesto, integridad, decisión humana o fallo se dejan quietos.
+  for f in "$REG"/*.path; do
+    [[ -e $f ]] || continue
+    n=$(basename "$f" .path)
+    echo "== $n =="
+    "$(realpath "$0")" __execute "$n" resume --if-interrupted || echo "$n terminó con código $?"
+  done
+  ;;
+ autostart)
+  # Servicio systemd de usuario que corre resume-pending al arrancar el servidor.
+  unit="$HOME/.config/systemd/user/swarm-resume.service"; mkdir -p "$(dirname "$unit")"
+  cat > "$unit" <<UNIT
+[Unit]
+Description=Retomar encargos del swarm interrumpidos
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=$HOME/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/sleep 60
+ExecStart=$(realpath "$0") resume-pending
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload && systemctl --user enable swarm-resume.service
+  echo "Servicio instalado: $unit"
+  echo "Para que corra al arrancar sin que inicies sesión:  sudo loginctl enable-linger $USER"
+  echo "Bitácora:  journalctl --user -u swarm-resume -f"
+  ;;
+ quota-reset)
+  # User confirms actual renewal; per-project resume --reset-quota also required.
+  exec 9>"$REG/server.lock"; flock -n 9 || { echo 'Hay un encargo activo'; exit 2; }
+  rm -f "$REG/quota.json" "$REG/quota.blocked"; echo 'Bloqueo global retirado. Usa resume --reset-quota para el proyecto.' ;;
+ attach) name=${1:?}; valid "$name"; tmux attach-session -t "swarm-$name" ;;
+ status) name=${1:?}; shift; dir=$(need "$name"); ws=$(wsof "$name")
+  if python3 -c 'import tomllib' 2>/dev/null; then PYTHONDONTWRITEBYTECODE=1 python3 "$HARNESS/swarm.py" --project "$dir" --workspace "$ws" status "$@"
+  else mapfile -t E < <(envs "$name"); sbx exec "${E[@]}" "swarm-$name" python3 "$HARNESS/swarm.py" status "$@"; fi ;;
+ cleanup) name=${1:?}; shift; dir=$(need "$name"); exec 9>"$REG/server.lock"; flock -n 9 || { echo 'Hay un encargo activo'; exit 2; }
+  mapfile -t E < <(envs "$name"); sbx exec "${E[@]}" "swarm-$name" python3 "$HARNESS/swarm.py" cleanup "$@"; sbx stop "swarm-$name" ;;
+ shell) name=${1:?}; dir=$(need "$name"); mapfile -t E < <(envs "$name"); sbx exec -it -w "$(wsof "$name")" "${E[@]}" "swarm-$name" bash ;;
+ stop) name=${1:?}; need "$name" >/dev/null; sbx stop "swarm-$name" ;;
+ ls) for f in "$REG"/*.path; do [[ -e $f ]] || continue; n=$(basename "$f" .path); printf '%s\n  proyecto:  %s\n  workspace: %s\n' "$n" "$(cat "$f")" "$(wsof "$n")"; done; sbx ls ;;
+ *) echo 'swarm new PATH [NAME] | up NAME | run NAME TASK | resume NAME [ID] [flags] | attach NAME | status NAME [ID] | cleanup NAME [ID] | shell NAME | stop NAME | quota-reset | resume-pending | autostart | ls' ;;
+esac
